@@ -1,0 +1,113 @@
+name: Build Camoufox
+
+on:
+  push:
+    branches: [camoufox-build-clean, camoufox-build-fix]
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: 'Branch to build'
+        default: 'camoufox-build-clean'
+        required: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    
+    env:
+      MOZCONFIG: browser/mozconfig
+      
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential clang curl wget unzip zip \
+            python3 python3-pip python3-dev \
+            llvm llvm-dev libclang-dev libstdc++-dev \
+            libgtk-3-dev libdbus-1-dev libdbus-glib-1-dev \
+            libalsa-dev libpulse-dev libxt-dev libxtst-dev \
+            libnss3-dev libxkbcommon-dev libwayland-dev \
+            libegl1-mesa-dev libgles2-mesa-dev libgl1-mesa-dev \
+            libwayland-cursor0 libwayland-egl1 \
+            libxcb1 libxcb1-dev libx11-xcb-dev libxcb-icccm4 \
+            libxcb-image0 libxcb-keysyms1 libxcb-randr0 \
+            libxcb-render-util0 libxcb-shape0 libxcb-shm0 \
+            libxcb-xfixes0 libxcb-xinerama0 libxcb-xkb1 \
+            libxkbcommon-x11-0 libxkbcommon-dev libfontconfig1 \
+            libfreetype6 libharfbuzz0b libicu-dev \
+            zip unzip bzip2 gzip tar autoconf automake \
+            libtool pkg-config rustc cargo \
+            ccache
+            
+      - name: Install Rust
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: stable
+          
+      - name: Set up ccache
+        uses: actions/cache@v4
+        with:
+          key: ${{ runner.os }}-ccache-${{ github.ref }}-${{ github.run_id }}
+          path: /root/.mozbuild/ccache
+          
+      - name: Fetch Firefox source
+        run: |
+          cd browser
+          if [ ! -d "camoufox-159.0-beta.35" ]; then
+            echo "Downloading Firefox source..."
+            wget -q https://archive.mozilla.org/pub/firefox/releases/159.0/source/firefox-159.0.source.tar.xz
+            tar xf firefox-159.0.source.tar.xz
+            mv firefox-159.0 camoufox-159.0-beta.35
+          fi
+          
+      - name: Build Camoufox
+        run: |
+          cd browser
+          echo "Starting build..."
+          ./mach build -j1 2>&1 | tee build.log || true
+          
+      - name: Check build result
+        run: |
+          cd browser
+          if [ -f obj-aarch64-unknown-linux-musl/dist/bin/camoufox ]; then
+            echo "BUILD_SUCCESS=true" >> $GITHUB_OUTPUT
+            echo "Build successful!"
+            ls -la dist/bin/camoufox dist/bin/libxul.so
+          else
+            echo "BUILD_SUCCESS=false" >> $GITHUB_OUTPUT
+            echo "Build failed or incomplete"
+            ls -la dist/bin/ 2>/dev/null || echo "No dist/bin directory"
+          fi
+        id: build_result
+        
+      - name: Upload build artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: camoufox-binaries-${{ github.run_id }}
+          path: |
+            browser/obj-aarch64-unknown-linux-musl/dist/bin/camoufox
+            browser/obj-aarch64-unknown-linux-musl/dist/bin/camoufox-bin
+            browser/obj-aarch64-unknown-linux-musl/dist/bin/libxul.so
+          retention-days: 7
+          
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: camoufox-build-log-${{ github.run_id }}
+          path: |
+            browser/build.log
+          retention-days: 7
