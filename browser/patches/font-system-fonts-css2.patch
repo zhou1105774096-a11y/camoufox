@@ -1,0 +1,141 @@
+diff --git a/layout/base/moz.build b/layout/base/moz.build
+index 2ec366ca45..bcdc4301b9 100644
+--- a/layout/base/moz.build
++++ b/layout/base/moz.build
+@@ -146,6 +146,7 @@ LOCAL_INCLUDES += [
+     "../tables",
+     "../xul",
+     "../xul/tree/",
++    "/camoucfg",
+     "/docshell/base",
+     "/dom/base",
+     "/dom/html",
+diff --git a/layout/base/nsLayoutUtils.cpp b/layout/base/nsLayoutUtils.cpp
+index 98152b5bc0..92d9cd38ba 100644
+--- a/layout/base/nsLayoutUtils.cpp
++++ b/layout/base/nsLayoutUtils.cpp
+@@ -4,6 +4,8 @@
+ 
+ #include "nsLayoutUtils.h"
+ 
++#include "MaskConfig.hpp"
++#include "mozilla/dom/NavigatorManager.h"
+ #include <algorithm>
+ #include <limits>
+ 
+@@ -9852,8 +9854,83 @@ already_AddRefed<nsFontMetrics> nsLayoutUtils::GetMetricsFor(
+   return aPresContext->GetMetricsFor(font, params);
+ }
+ 
+-static void GetSpoofedSystemFontForRFP(LookAndFeel::FontID aFontID,
++static void GetSpoofedSystemFontForRFP(MaskConfig::SpoofedOS aOS,
++                                       LookAndFeel::FontID aFontID,
+                                        gfxFontStyle& aStyle, nsAString& aName) {
++  // Camoufox: return the family-name string aOS, the OS the document's context
++  // presents, would. Firefox's CSS resolver routes the CSS2
++  // system-font keywords (caption / icon / menu / message-box /
++  // small-caption / status-bar) through this function. CreepJS's headless
++  // detector reads `getComputedStyle().fontFamily` after setting
++  // `font: caption !important` and emits "<family>:Linux" / "<family>:Mac" /
++  // "<family>:Windows" attributions. Without this hook the Linux build emits
++  // `sans-serif` (which fontconfig resolves to "Sans") for every spoofed OS,
++  // leaking Linux. Sibling to the system-ui hook in
++  // gfxPlatformFontList::GetSystemUIFontFamilies().
++  //
++  // ComputeSystemFont() below only routes *content* documents here, so this
++  // never changes what the browser's own chrome UI resolves to.
++  // Every branch must mark the result as a system font, as the upstream path at
++  // the end of this function does: ComputeSystemFont copies the flag into
++  // FontFamilyList::is_system_font, and without it canvas's font setter
++  // overrides the size and cannot serialize the value, so
++  // `ctx.font = "caption"` was silently ignored ("10px sans-serif").
++  if (aOS == MaskConfig::SpoofedOS::MacOS) {
++    // Same per-keyword table as a real macOS (see the XP_MACOSX branch below).
++    aName = u"-apple-system"_ns;
++    switch (aFontID) {
++      case LookAndFeel::FontID::Caption:
++      case LookAndFeel::FontID::Menu:
++        aStyle.size = 13;
++        break;
++      case LookAndFeel::FontID::SmallCaption:
++        aStyle.weight = gfxFontStyle::FontWeight::BOLD;
++        [[fallthrough]];
++      case LookAndFeel::FontID::MessageBox:
++      case LookAndFeel::FontID::StatusBar:
++        aStyle.size = 11;
++        break;
++      default:
++        aStyle.size = 12;
++        break;
++    }
++    aStyle.systemFont = true;
++    return;
++  }
++  if (aOS == MaskConfig::SpoofedOS::Windows) {
++    // Stock Windows converts the NONCLIENTMETRICS height to CSS px, so every
++    // keyword is 12 px at any display scale.
++    // Form controls resolve -moz-button/-moz-field/-moz-list, which stock
++    // Windows maps to the dialog font "MS Shell Dlg 2" (nsLookAndFeel::
++    // GetLookAndFeelFont, aUseShellDlg); every other keyword is the
++    // NONCLIENTMETRICS face. Answering "Segoe UI" for all of them made
++    // getComputedStyle(button).fontFamily and form-control metrics differ from
++    // stock (Win11: 13.3333px "MS Shell Dlg 2" vs "Segoe UI", 22 vs 23 px).
++    switch (aFontID) {
++      case LookAndFeel::FontID::MozButton:
++      case LookAndFeel::FontID::MozField:
++      case LookAndFeel::FontID::MozList:
++        aName = u"MS Shell Dlg 2"_ns;
++        break;
++      default:
++        aName = u"Segoe UI"_ns;
++        break;
++    }
++    aStyle.size = 12;
++    aStyle.systemFont = true;
++    return;
++  }
++  if (aOS == MaskConfig::SpoofedOS::Linux) {
++    // A stock Ubuntu desktop: GTK interface font "Ubuntu 11" (11pt = 14.6667
++    // CSS px). Upstream's RFP value for Linux ("sans-serif" 15px) is what a
++    // resistFingerprinting user shows, not a regular desktop.
++    aName = u"Ubuntu"_ns;
++    aStyle.size = 14.6667f;
++    aStyle.systemFont = true;
++    return;
++  }
++  // iPhone / unspoofed: fall through to upstream behavior.
++
+ #if defined(XP_MACOSX) || defined(MOZ_WIDGET_UIKIT)
+   aName = u"-apple-system"_ns;
+   // Values taken from a macOS 10.15 system.
+@@ -9908,9 +9985,27 @@ void nsLayoutUtils::ComputeSystemFont(nsFont* aSystemFont,
+                                       const Document* aDocument) {
+   gfxFontStyle fontStyle;
+   nsAutoString systemFontName;
+-  if (aDocument->ShouldResistFingerprinting(
+-          RFPTarget::FontVisibilityRestrictGenerics)) {
+-    GetSpoofedSystemFontForRFP(aFontID, fontStyle, systemFontName);
++  // Camoufox: take the spoof path whenever navigator.platform is spoofed, not
++  // only when the FontVisibilityRestrictGenerics RFP target is active. That
++  // target is NOT in Firefox's default-enabled set (RFPTargetsDefault.inc) and
++  // Camoufox never turns it on, so the original guard left the spoof dead: the
++  // real system font ("sans-serif" on Linux) leaked through
++  // getComputedStyle().fontFamily for the CSS2 system-font keywords, exposing
++  // the host OS (CreepJS "platform hints: sans-serif:Linux").
++  //
++  // Chrome documents are excluded. They are not reachable by the page, and
++  // handing the browser's own UI a family name from another OS ("Segoe UI" on
++  // Linux, "-apple-system" on Windows) leaves the toolbar and menus falling
++  // back to the default serif font -- see daijro/camoufox#695.
++  const bool content = aDocument && !aDocument->IsInChromeDocShell();
++  const auto os = content ? mozilla::dom::NavigatorManager::GetSpoofedOS(
++                                mozilla::dom::RoverfoxStorageManager::
++                                    UserContextId(aDocument))
++                          : MaskConfig::SpoofedOS::None;
++  if (content && (os != MaskConfig::SpoofedOS::None ||
++                  aDocument->ShouldResistFingerprinting(
++                      RFPTarget::FontVisibilityRestrictGenerics))) {
++    GetSpoofedSystemFontForRFP(os, aFontID, fontStyle, systemFontName);
+   } else if (!LookAndFeel::GetFont(aFontID, systemFontName, fontStyle)) {
+     return;
+   }
