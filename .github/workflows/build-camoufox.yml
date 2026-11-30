@@ -75,13 +75,13 @@ jobs:
           
       - name: Build Camoufox
         run: |
-          cd browser
+          cd browser/camoufox-159.0-beta.35
           echo "Starting build..."
           ./mach build -j1 2>&1 | tee build.log || true
           
       - name: Check build result
         run: |
-          cd browser
+          cd browser/camoufox-159.0-beta.35
           if [ -f dist/bin/camoufox ]; then
             echo "BUILD_SUCCESS=true" >> $GITHUB_OUTPUT
             echo "Build successful!"
@@ -99,9 +99,9 @@ jobs:
         with:
           name: camoufox-binaries-${{ github.run_id }}
           path: |
-            browser/obj-aarch64-unknown-linux-musl/dist/bin/camoufox
-            browser/obj-aarch64-unknown-linux-musl/dist/bin/camoufox-bin
-            browser/obj-aarch64-unknown-linux-musl/dist/bin/libxul.so
+            browser/camoufox-159.0-beta.35/obj-aarch64-unknown-linux-musl/dist/bin/camoufox
+            browser/camoufox-159.0-beta.35/obj-aarch64-unknown-linux-musl/dist/bin/camoufox-bin
+            browser/camoufox-159.0-beta.35/obj-aarch64-unknown-linux-musl/dist/bin/libxul.so
           retention-days: 7
           
       - name: Upload build log
@@ -110,5 +110,5 @@ jobs:
         with:
           name: camoufox-build-log-${{ github.run_id }}
           path: |
-            browser/build.log
+            browser/camoufox-159.0-beta.35/build.log
           retention-days: 7
