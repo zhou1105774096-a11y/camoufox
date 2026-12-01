@@ -48,7 +48,7 @@ jobs:
           # 注意：alpine:3.24 的 clang/lld 主版本是 22（clang22 / lld22），
           # 不是 aports master 里的 23（那是 edge）。用 22 与本机一致。
           apk add --no-cache \
-            alpine-sdk build-base clang22 clang22-libclang lld22 \
+            alpine-sdk build-base bash clang22 clang22-libclang lld22 \
             llvm llvm22-dev compiler-rt wasi-sdk nasm \
             python3 py3-pip py3-setuptools py3-virtualenv \
             rust cargo cbindgen \
@@ -112,7 +112,13 @@ jobs:
         run: |
           set -eux
           cd browser
+          # 注意：musl 修复走下面的 Alpine aports 补丁集。
+          # 仓库里的 patches/zzzz-musl-alpine.patch 与 Alpine 的
+          # fix-fortify / wasip1 / musl-no-linux-prctl / rust-lto-thin
+          # 覆盖完全相同的 4 个文件，这里应用会重复，因此临时移除。
+          mv patches/zzzz-musl-alpine.patch /tmp/zzzz-musl-alpine.patch.bak
           python3 scripts/patch.py "${FF_VER}" "${FF_REL}" 2>&1 | tail -30
+          mv /tmp/zzzz-musl-alpine.patch.bak patches/zzzz-musl-alpine.patch
 
       - name: 打 Alpine musl 补丁
         timeout-minutes: 10
