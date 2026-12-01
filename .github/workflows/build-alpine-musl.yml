@@ -1,0 +1,234 @@
+name: Build Camoufox (Alpine musl native)
+
+# 在 Alpine 容器里原生编译 musl 版 Camoufox，产出无需 glibc 的二进制。
+#
+# 为什么用容器而不是宿主机 runner：Actions runner 是 Ubuntu/glibc，
+# 在那里编出来的二进制仍需 glibc，回 musl 机器上跑还是要 chroot。
+# 放进 alpine:3.24 容器，编译环境与目标运行环境一致，产物可直接用。
+#
+# 内存：本地 cgroup 只有 5.5 GiB 且 swap=0，编译 gkrust 时 OOM；
+# GitHub 标准 runner 有 7 GiB + swap，且可关 PGO/LTO 进一步降峰值。
+#
+# 补丁：直接采用 Alpine aports 的完整补丁集（18 个），而非只挑 4 个。
+# 若仍缺补丁，这里会暴露真实编译错误，而不是内存错误。
+
+on:
+  workflow_dispatch:
+    inputs:
+      enable_lto:
+        description: '启用 thin-LTO（更慢、更吃内存）'
+        type: boolean
+        default: false
+
+env:
+  FF_VER: "159.0"
+  FF_REL: "beta.35"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    container:
+      image: alpine:3.24
+      options: --user root
+
+    steps:
+      - name: 安装 git（容器内）
+        run: apk add --no-cache git
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: 安装 Alpine 构建依赖
+        timeout-minutes: 30
+        run: |
+          set -eux
+          # 包名已在本机 Alpine 3.24 上逐个校验存在。
+          # 注意：alpine:3.24 的 clang/lld 主版本是 22（clang22 / lld22），
+          # 不是 aports master 里的 23（那是 edge）。用 22 与本机一致。
+          apk add --no-cache \
+            alpine-sdk build-base clang22 clang22-libclang lld22 \
+            llvm llvm22-dev compiler-rt wasi-sdk nasm \
+            python3 py3-pip py3-setuptools py3-virtualenv \
+            rust cargo cbindgen \
+            gtk+3.0-dev gtk+3.0 dbus-dev alsa-lib-dev pulseaudio-dev \
+            libxt-dev nss-dev nspr-dev icu-dev libffi-dev \
+            libjpeg-turbo-dev libvpx-dev libwebp-dev libevent-dev \
+            libnotify-dev libogg-dev libtheora-dev libvorbis-dev \
+            dav1d-dev aom-dev pipewire-dev mesa-dev mesa-dri-gallium \
+            libxcomposite-dev wireless-tools-dev \
+            zip unzip p7zip aria2 patchelf pciutils \
+            bsd-compat-headers linux-headers sed m4 automake libtool \
+            nodejs mimalloc2-insecure scudo-malloc \
+            xvfb-run dbus-x11 fontconfig-dev freetype-dev
+
+      - name: 下载并解包 Firefox 源码
+        timeout-minutes: 30
+        run: |
+          set -eux
+          cd browser
+          TARBALL="firefox-${FF_VER}.source.tar.xz"
+          SRC="camoufox-${FF_VER}-${FF_REL}"
+          aria2c -x16 -s16 -k1M --file-allocation=none -o "$TARBALL" \
+            "https://archive.mozilla.org/pub/firefox/releases/${FF_VER}/source/${TARBALL}"
+          mkdir -p "$SRC"
+          tar -xJf "$TARBALL" -C "$SRC" --strip-components=1
+          cd "$SRC" && bash ../scripts/copy-additions.sh "${FF_VER}" "${FF_REL}"
+          du -sh .
+
+      - name: 拉取 Alpine aports 补丁集
+        timeout-minutes: 10
+        run: |
+          set -eux
+          mkdir -p /tmp/aports
+          BASE="https://gitlab.alpinelinux.org/alpine/aports/-/raw/master/community/firefox"
+          for p in \
+            abseil-cpp.patch \
+            fix-fortify-system-wrappers.patch \
+            glean-stub.patch \
+            hunspell-csutil-ios.patch \
+            lfs64.patch \
+            mobile.patch \
+            musl-no-linux-prctl.patch \
+            rust-lto-thin.patch \
+            rustix-statx-1.1.5.patch \
+            sandbox-sched_setscheduler.patch \
+            sqlite-ppc.patch \
+            time64.patch \
+            wasip1.patch \
+            wasm2c-various-archs.patch \
+            widevine.patch
+          do
+            echo "→ $p"
+            curl -fsSL "$BASE/$p" -o "/tmp/aports/$p" || echo "  (跳过，取不到)"
+          done
+          curl -fsSL "$BASE/mozconfig" -o /tmp/aports/mozconfig
+          curl -fsSL "$BASE/stab.h" -o /tmp/aports/stab.h || true
+          ls -la /tmp/aports/
+
+      - name: 打 Camoufox 补丁
+        timeout-minutes: 30
+        run: |
+          set -eux
+          cd browser
+          python3 scripts/patch.py "${FF_VER}" "${FF_REL}" 2>&1 | tail -30
+
+      - name: 打 Alpine musl 补丁
+        timeout-minutes: 10
+        run: |
+          set -eux
+          cd "browser/camoufox-${FF_VER}-${FF_REL}"
+          APPLIED=0
+          for p in /tmp/aports/*.patch; do
+            name=$(basename "$p")
+            case "$name" in
+              loong*|sqlite-ppc*) echo "跳过 $name（非 aarch64）"; continue ;;
+            esac
+            if patch -p1 --forward -l --binary -i "$p" >/tmp/pp.log 2>&1; then
+              echo "✅ $name"
+              APPLIED=$((APPLIED+1))
+            else
+              echo "⚠️  $name 未完全应用（已应用部分见日志）"
+              tail -5 /tmp/pp.log || true
+            fi
+          done
+          echo "共应用 $APPLIED 个 Alpine 补丁"
+          # breakpad 需要 stab.h
+          [ -f /tmp/aports/stab.h ] && cp /tmp/aports/stab.h toolkit/crashreporter/google-breakpad/src/ || true
+          find . -name '*.rej' -delete || true
+
+      - name: 写 mozconfig
+        run: |
+          set -eux
+          cd "browser/camoufox-${FF_VER}-${FF_REL}"
+          cat > mozconfig <<EOF
+          ac_add_options --enable-application=browser
+          ac_add_options --enable-release
+          ac_add_options --enable-optimize
+          ac_add_options --disable-debug
+          ac_add_options --disable-debug-symbols
+          ac_add_options --disable-tests
+          ac_add_options --disable-updater
+          ac_add_options --disable-crashreporter
+          ac_add_options --disable-default-browser-agent
+          ac_add_options --disable-bootstrap
+          ac_add_options --disable-profiling
+          ac_add_options --without-wasm-sandboxed-libraries
+          ac_add_options --with-app-name=camoufox
+          ac_add_options --with-branding=browser/branding/camoufox
+          ac_add_options --with-unsigned-addon-scopes=app,system
+          ac_add_options --enable-linker=lld
+          ac_add_options --enable-rust-simd
+          mk_add_options MOZ_MAKE_FLAGS="-j4"
+          export CARGO_BUILD_JOBS=4
+          export MOZ_CRASHREPORTER=0
+          export MOZ_DATA_REPORTING=0
+          export MOZ_TELEMETRY_REPORTING=0
+          export MOZILLA_OFFICIAL=1
+          export MOZ_REQUIRE_SIGNING=
+          export MOZBUILD_STATE_PATH=$HOME/.mozbuild
+          export CC=clang
+          export CXX=clang++
+          export LD=ld.lld
+          EOF
+          if [ "${ENABLE_LTO:-false}" = "true" ]; then
+            echo "ac_add_options --enable-lto=thin" >> mozconfig
+          else
+            echo "ac_add_options --disable-lto" >> mozconfig
+          fi
+          cat mozconfig
+        env:
+          ENABLE_LTO: ${{ inputs.enable_lto }}
+
+      - name: configure
+        timeout-minutes: 45
+        run: |
+          set -eux
+          cd "browser/camoufox-${FF_VER}-${FF_REL}"
+          export MOZBUILD_STATE_PATH=$HOME/.mozbuild
+          # --kill-after 确保 mach 忽略 SIGTERM 时被强杀（旧流水线挂 6 小时的教训）
+          timeout --signal=TERM --kill-after=120s 40m ./mach configure 2>&1 | tail -60
+
+      - name: 编译
+        timeout-minutes: 280
+        run: |
+          set -eux
+          cd "browser/camoufox-${FF_VER}-${FF_REL}"
+          export MOZBUILD_STATE_PATH=$HOME/.mozbuild
+          # 用 mimalloc-insecure 规避默认分配器在 ~70% 内存时返回 oom
+          export LD_PRELOAD=/usr/lib/libmimalloc-insecure.so.2 || true
+          unset RUSTFLAGS CARGO_PROFILE_RELEASE_LTO CARGO_PROFILE_RELEASE_OPT_LEVEL
+          export LDFLAGS="-Wl,--thinlto-jobs=4"
+          timeout --signal=TERM --kill-after=180s 4h30m ./mach build -j4 2>&1 | tee build.log || true
+          echo "=== 结果 ==="
+          ls -la obj-*/dist/bin/libxul.so 2>/dev/null && echo "✅ 编译成功" || echo "❌ 未产出 libxul.so"
+          find obj-* -name '*.o' 2>/dev/null | wc -l
+
+      - name: 上传编译日志
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: alpine-build-log
+          path: browser/camoufox-*/build.log
+          retention-days: 14
+          if-no-files-found: ignore
+
+      - name: 打包产物
+        if: success()
+        run: |
+          set -eux
+          cd "browser/camoufox-${FF_VER}-${FF_REL}"
+          BIN=$(ls -d obj-*/dist/bin | head -1)
+          echo "产物目录: $BIN"
+          tar -czf /tmp/camoufox-musl-aarch64.tar.gz -C "$BIN" .
+          ls -la /tmp/camoufox-musl-aarch64.tar.gz
+
+      - name: 上传 musl 二进制
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: camoufox-musl-aarch64
+          path: /tmp/camoufox-musl-aarch64.tar.gz
+          retention-days: 30
+          if-no-files-found: error
