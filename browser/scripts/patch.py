@@ -10,6 +10,8 @@ Run:
 """
 
 import os
+import glob
+import platform
 import shlex
 import shutil
 import subprocess
@@ -28,6 +30,29 @@ from _mixin import (
 import pgo
 
 options, args = get_options()
+
+
+def _is_musl_host():
+    """True when the build host is musl-based (Alpine and friends).
+
+    Camoufox's asset mozconfigs assume a glibc host: they ship Mozilla's
+    bootstrapped clang and use a glibc-trained PGO profile, and both are
+    unusable on musl. musl's ldd prints its banner to stderr, not stdout, and
+    platform.libc_ver() reports it directly on Python 3.10+, so check both.
+    """
+    if glob.glob('/lib/ld-musl-*.so.1'):
+        return True
+    if platform.libc_ver()[0] == 'musl':
+        return True
+    try:
+        proc = subprocess.run(['ldd', '--version'], capture_output=True,
+                              text=True)
+    except OSError:
+        return False
+    return 'musl' in (proc.stdout + proc.stderr).lower()
+
+
+IS_MUSL_HOST = _is_musl_host()
 
 """
 Main patcher functions
@@ -153,6 +178,17 @@ class Patcher:
         if os.path.exists(target_mozconfig):
             with open(target_mozconfig, encoding='utf-8') as f:
                 content += f.read()
+        # Alpine/musl: Mozilla's bootstrapped toolchain and its PGO profile are
+        # glibc binaries and unusable here. Appended last on purpose - a
+        # repeated ac_add_options is resolved in favour of the last one, so
+        # this has to come after base.mozconfig's --enable-bootstrap and
+        # --enable-lto/--enable-profile-use. Full LTO also needs ~12 GB to
+        # link libxul.so (daijro/camoufox#1095).
+        if IS_MUSL_HOST:
+            content += ("\n# --- Alpine/musl host overrides (must stay last) ---\n"
+                        "ac_add_options --disable-bootstrap\n"
+                        "ac_add_options --disable-profile-use\n"
+                        "ac_add_options --disable-lto\n")
 
         print(f"-> Writing mozconfig, target is {self.moz_target}")
         with open("mozconfig", 'w', encoding='utf-8') as f:
@@ -237,7 +273,13 @@ if __name__ == "__main__":
 
     RUST = mozilla_rust_version(f'camoufox-{VERSION}-{RELEASE}')
     install_rust(RUST, TARGET)
-    PGO_PROFILE = pgo.fetch(TARGET, ARCH, VERSION)
+    if IS_MUSL_HOST:
+        # The profile is glibc-trained and mozconfig here disables
+        # --enable-profile-use, so fetching it would only cost a download.
+        print("musl host: skipping the PGO profile fetch (profile-use is disabled)")
+        PGO_PROFILE = ''
+    else:
+        PGO_PROFILE = pgo.fetch(TARGET, ARCH, VERSION)
 
     # Apply the patches
     patcher = Patcher(MOZ_TARGET, TARGET, RUST, PGO_PROFILE)

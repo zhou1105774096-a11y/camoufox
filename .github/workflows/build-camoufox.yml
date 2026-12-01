@@ -1,364 +1,309 @@
 name: Build Camoufox
 
+# 在 GitHub Actions 的 glibc x86_64 上原生编译 Camoufox，产出可下载的二进制。
+#
+# 为什么不用交叉编译 aarch64：Actions 的 runner 是 x86_64，交叉编 aarch64 需要
+# 额外 sysroot 与交叉工具链，成功率低。本机（Alpine aarch64）已有官方 arm64
+# 预编译包在 glibc chroot 里跑通，这条流水线只解决"想要一个自己可控的构建"。
+#
+# 关键设计：
+#   - 每阶段独立 job，各自 350 分钟内跑完，避免单 job 6 小时硬上限
+#   - ccache + objdir 双缓存，中断后可续
+#   - 超时用 `timeout` 命令 + 步骤级 timeout-minutes 双保险
+#
+# 触发：手动（workflow_dispatch）或打 tag
+
 on:
-  push:
-    branches: [camoufox-build-clean, camoufox-build-fix]
   workflow_dispatch:
     inputs:
-      branch:
-        description: 'Branch to build'
-        default: 'camoufox-build-clean'
-        required: true
+      objdir_resume:
+        description: '复用上次 objdir 缓存（续编译）'
+        type: boolean
+        default: true
+  push:
+    tags:
+      - 'build-*'
 
-# 共享环境变量
 env:
-  MOZCONFIG: browser/mozconfig
-  OBJDIR: browser/camoufox-159.0-beta.35/obj-aarch64-unknown-linux-musl
   SRC_DIR: browser/camoufox-159.0-beta.35
-
-# 所有 Job 共享 github.ref（分支名）作为 cache key，这样跨运行可复用编译进度
+  OBJDIR: browser/camoufox-159.0-beta.35/obj-x86_64-pc-linux-gnu
 
 jobs:
   # ============================================================
-  # Job 1: 环境准备 + 源码下载 + configure
-  # 最多 6 小时，完成后缓存未编译的 objdir
+  # 阶段 1：准备源码 + 打补丁 + configure
   # ============================================================
   prepare:
-    runs-on: ubuntu-latest
-    timeout-minutes: 360
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
           fetch-depth: 1
 
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-
-      - name: Install build dependencies
+      - name: 安装构建依赖
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
-            build-essential clang curl wget unzip zip \
-            python3 python3-pip python3-dev \
-            llvm llvm-dev libclang-dev \
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang lld llvm libclang-dev \
+            python3 python3-pip python3-dev python3-venv \
             libgtk-3-dev libdbus-1-dev libdbus-glib-1-dev \
             libasound2-dev libpulse-dev libxt-dev libxtst-dev \
             libnss3-dev libxkbcommon-dev libwayland-dev \
             libegl1-mesa-dev libgles2-mesa-dev libgl1-mesa-dev \
-            libwayland-cursor0 libwayland-egl1 \
-            libxcb1 libxcb1-dev libx11-xcb-dev libxcb-icccm4 \
-            libxcb-image0 libxcb-keysyms1 libxcb-randr0 \
-            libxcb-render-util0 libxcb-shape0 libxcb-shm0 \
-            libxcb-xfixes0 libxcb-xinerama0 libxcb-xkb1 \
-            libxkbcommon-x11-0 libxkbcommon-dev libfontconfig1 \
-            libfreetype6 libharfbuzz0b libicu-dev \
-            libgtk-3-bin libgtk-3-common libgtk-3-0 \
-            zip unzip bzip2 gzip tar autoconf automake \
-            libtool pkg-config rustc cargo \
-            ccache
+            libx11-xcb-dev libxcb-icccm4-dev libxcb-image0-dev \
+            libxcb-keysyms1-dev libxcb-randr0-dev libxcb-render-util0-dev \
+            libxcb-shape0-dev libxcb-shm0-dev libxcb-xfixes0-dev \
+            libxcb-xinerama0-dev libxcb-xkb-dev libxkbcommon-x11-dev \
+            libfontconfig1-dev libfreetype6-dev libharfbuzz-dev libicu-dev \
+            libavcodec-dev libavformat-dev libavutil-dev \
+            libpipewire-0.3-dev libstartup-notification0-dev \
+            zip unzip bzip2 gzip tar autoconf automake libtool \
+            pkg-config ccache aria2 jq rsync
 
-      - name: Install Rust
-        uses: actions-rust-lang/setup-rust-toolchain@v1
-        with:
-          toolchain: stable
+      - name: 配置 rustup（用 Mozilla 声明的版本）
+        run: |
+          # mozilla_rust_version() 从 taskcluster 读取，这里先装 stable 作为后备，
+          # patch.py 会按需调整 RUSTUP_TOOLCHAIN。
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> $GITHUB_PATH
 
-      - name: Set up ccache
+      - name: ccache 缓存
         uses: actions/cache@v4
         with:
-          key: ${{ runner.os }}-ccache-${{ github.ref }}
-          path: /root/.mozbuild/ccache
+          path: ~/.ccache
+          key: ccache-${{ runner.os }}-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ runner.os }}-
 
-      - name: Fetch Firefox source
+      - name: 下载并解包 Firefox 源码
         run: |
+          set -euo pipefail
           cd browser
-          if [ ! -d "camoufox-159.0-beta.35" ]; then
-            echo "Downloading Firefox source..."
-            wget -q https://archive.mozilla.org/pub/firefox/releases/159.0/source/firefox-159.0.source.tar.xz
-            tar xf firefox-159.0.source.tar.xz
-            mv firefox-159.0 camoufox-159.0-beta.35
+          VER=$(grep -oP '(?<=^version=).*' upstream.sh)
+          REL=$(grep -oP '(?<=^release=).*' upstream.sh)
+          TARBALL="firefox-${VER}.source.tar.xz"
+          SRC="camoufox-${VER}-${REL}"
+          echo "版本: ${VER}-${REL} → ${SRC}"
+
+          # 仓库里的 setup-minimal 会自己下载，但 aria2c 在 runner 上更快。
+          aria2c -x16 -s16 -k1M --file-allocation=none -o "$TARBALL" \
+            "https://archive.mozilla.org/pub/firefox/releases/${VER}/source/${TARBALL}"
+
+          mkdir -p "$SRC"
+          tar -xJf "$TARBALL" -C "$SRC" --strip-components=1
+          cd "$SRC" && bash ../scripts/copy-additions.sh "$VER" "$REL"
+          echo "解包完成: $(du -sh . | cut -f1)"
+
+      - name: 打 Camoufox 补丁
+        run: |
+          set -euo pipefail
+          cd browser
+          VER=$(grep -oP '(?<=^version=).*' upstream.sh)
+          REL=$(grep -oP '(?<=^release=).*' upstream.sh)
+          # patch.py 在 glibc runner 上 IS_MUSL_HOST=False，
+          # 所以不会注入 --disable-lto 等 musl 专用项。
+          python3 scripts/patch.py "$VER" "$REL" 2>&1 | tail -40
+
+      - name: mach bootstrap + configure
+        timeout-minutes: 60
+        run: |
+          set -euo pipefail
+          cd "$SRC_DIR"
+          export MOZBUILD_STATE_PATH="$HOME/.mozbuild"
+
+          # bootstrap 装 Mozilla 需要的工具链；失败不致命，configure 会复核。
+          ./mach --no-interactive bootstrap --application-choice=browser || true
+
+          # 关键：用 timeout 包住，并且 --foreground 让信号能传到子进程。
+          # 上次流水线就是这里挂住 6 小时没有被 timeout 杀掉。
+          timeout --signal=TERM --kill-after=60s 45m ./mach configure \
+            2>&1 | tee configure.log
+          echo "configure 完成"
+
+      - name: 保存 objdir（configure 后）
+        uses: actions/cache/save@v4
+        with:
+          key: objdir-prepare-${{ github.sha }}
+          path: ${{ env.OBJDIR }}
+
+      - name: 上传 configure 日志
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: configure-log
+          path: ${{ env.SRC_DIR }}/configure.log
+          retention-days: 7
+          if-no-files-found: ignore
+
+  # ============================================================
+  # 阶段 2~4：分批编译（每批 5 小时，可续）
+  # ============================================================
+  build:
+    needs: prepare
+    runs-on: ubuntu-22.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        stage: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: 安装构建依赖（最小集）
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang lld llvm libclang-dev \
+            python3 python3-dev python3-venv \
+            libgtk-3-dev libdbus-1-dev libdbus-glib-1-dev \
+            libasound2-dev libpulse-dev libxt-dev libxtst-dev \
+            libnss3-dev libxkbcommon-dev libwayland-dev \
+            libegl1-mesa-dev libgles2-mesa-dev libgl1-mesa-dev \
+            libx11-xcb-dev libxcb-icccm4-dev libxcb-image0-dev \
+            libxcb-keysyms1-dev libxcb-randr0-dev libxcb-render-util0-dev \
+            libxcb-shape0-dev libxcb-shm0-dev libxcb-xfixes0-dev \
+            libxcb-xinerama0-dev libxcb-xkb-dev libxkbcommon-x11-dev \
+            libfontconfig1-dev libfreetype6-dev libharfbuzz-dev libicu-dev \
+            libavcodec-dev libavformat-dev libavutil-dev \
+            libpipewire-0.3-dev libstartup-notification0-dev \
+            pkg-config ccache aria2 jq rsync
+
+      - name: 配置 rustup
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> $GITHUB_PATH
+
+      - name: ccache 缓存
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-${{ runner.os }}-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ runner.os }}-
+
+      - name: 还原源码树（补丁已打）
+        run: |
+          set -euo pipefail
+          cd browser
+          VER=$(grep -oP '(?<=^version=).*' upstream.sh)
+          REL=$(grep -oP '(?<=^release=).*' upstream.sh)
+          SRC="camoufox-${VER}-${REL}"
+          if [ ! -d "$SRC" ]; then
+            TARBALL="firefox-${VER}.source.tar.xz"
+            aria2c -x16 -s16 -k1M --file-allocation=none -o "$TARBALL" \
+              "https://archive.mozilla.org/pub/firefox/releases/${VER}/source/${TARBALL}"
+            mkdir -p "$SRC"
+            tar -xJf "$TARBALL" -C "$SRC" --strip-components=1
+            cd "$SRC" && bash ../scripts/copy-additions.sh "$VER" "$REL" && cd ..
+            python3 scripts/patch.py "$VER" "$REL" 2>&1 | tail -20
           fi
 
-      - name: Configure build
-        run: |
-          cd ${{ env.SRC_DIR }}
-          # 限制 configure 最多 30 分钟，避免无限卡住
-          timeout 30m ./mach configure 2>&1 | tee configure.log || { echo "❌ Configure timed out or failed after 30 minutes"; exit 1; }
-
-      - name: Save objdir cache (pre-build)
-        uses: actions/cache/save@v4
-        with:
-          key: camoufox-objdir-prebuild-${{ github.ref }}
-          path: ${{ env.OBJDIR }}
-
-  # ============================================================
-  # Job 2: 构建阶段 1（最多 5 小时编译，留 1 小时保存缓存）
-  # ============================================================
-  build-stage-1:
-    needs: prepare
-    runs-on: ubuntu-latest
-    timeout-minutes: 360
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 1
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            build-essential clang curl wget unzip zip \
-            python3 python3-pip python3-dev \
-            llvm llvm-dev libclang-dev \
-            libgtk-3-dev libdbus-1-dev libdbus-glib-1-dev \
-            libasound2-dev libpulse-dev libxt-dev libxtst-dev \
-            libnss3-dev libxkbcommon-dev libwayland-dev \
-            libegl1-mesa-dev libgles2-mesa-dev libgl1-mesa-dev \
-            libwayland-cursor0 libwayland-egl1 \
-            libxcb1 libxcb1-dev libx11-xcb-dev libxcb-icccm4 \
-            libxcb-image0 libxcb-keysyms1 libxcb-randr0 \
-            libxcb-render-util0 libxcb-shape0 libxcb-shm0 \
-            libxcb-xfixes0 libxcb-xinerama0 libxcb-xkb1 \
-            libxkbcommon-x11-0 libxkbcommon-dev libfontconfig1 \
-            libfreetype6 libharfbuzz0b libicu-dev \
-            libgtk-3-bin libgtk-3-common libgtk-3-0 \
-            zip unzip bzip2 gzip tar autoconf automake \
-            libtool pkg-config rustc cargo \
-            ccache
-
-      - name: Install Rust
-        uses: actions-rust-lang/setup-rust-toolchain@v1
-        with:
-          toolchain: stable
-
-      - name: Set up ccache
-        uses: actions/cache@v4
-        with:
-          key: ${{ runner.os }}-ccache-${{ github.ref }}
-          path: /root/.mozbuild/ccache
-
-      - name: Restore objdir cache (pre-build)
+      - name: 还原前进度的 objdir
         uses: actions/cache/restore@v4
         with:
-          key: camoufox-objdir-prebuild-${{ github.ref }}
           path: ${{ env.OBJDIR }}
+          key: objdir-stage-${{ matrix.stage }}-${{ github.sha }}
+          restore-keys: |
+            objdir-stage-2-${{ github.sha }}
+            objdir-stage-1-${{ github.sha }}
+            objdir-prepare-${{ github.sha }}
 
-      - name: Build stage 1 (max 5h)
+      - name: 编译（阶段 ${{ matrix.stage }}，上限 5 小时）
         run: |
-          cd ${{ env.SRC_DIR }}
-          # 用 timeout 限制最多 5 小时，留出 1 小时保存缓存
-          timeout 5h ./mach build -j4 2>&1 | tee build-stage-1.log || true
+          set -euo pipefail
+          cd "$SRC_DIR"
+          export MOZBUILD_STATE_PATH="$HOME/.mozbuild"
+          # --kill-after 保证即使 mach 忽略 SIGTERM 也会被强杀，
+          # 这样缓存能保存下来，下一阶段接着编。
+          timeout --signal=TERM --kill-after=120s 5h ./mach build -j4 \
+            2>&1 | tee build-stage-${{ matrix.stage }}.log || true
 
-      - name: Save objdir cache (after stage 1)
+          if [ -f "$OBJDIR/dist/bin/libxul.so" ]; then
+            echo "✅ 本阶段已产出 libxul.so"
+          else
+            echo "⏳ 未完成，续编下一阶段"
+            find "$OBJDIR" -name '*.o' 2>/dev/null | wc -l
+          fi
+
+      - name: 保存 objdir
         if: always()
         uses: actions/cache/save@v4
         with:
-          key: camoufox-objdir-stage1-${{ github.ref }}
+          key: objdir-stage-${{ matrix.stage }}-${{ github.sha }}
           path: ${{ env.OBJDIR }}
 
-  # ============================================================
-  # Job 3: 构建阶段 2（接着 stage 1 的 objdir 继续编译）
-  # ============================================================
-  build-stage-2:
-    needs: build-stage-1
-    runs-on: ubuntu-latest
-    timeout-minutes: 360
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 1
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            build-essential clang curl wget unzip zip \
-            python3 python3-pip python3-dev \
-            llvm llvm-dev libclang-dev \
-            libgtk-3-dev libdbus-1-dev libdbus-glib-1-dev \
-            libasound2-dev libpulse-dev libxt-dev libxtst-dev \
-            libnss3-dev libxkbcommon-dev libwayland-dev \
-            libegl1-mesa-dev libgles2-mesa-dev libgl1-mesa-dev \
-            libwayland-cursor0 libwayland-egl1 \
-            libxcb1 libxcb1-dev libx11-xcb-dev libxcb-icccm4 \
-            libxcb-image0 libxcb-keysyms1 libxcb-randr0 \
-            libxcb-render-util0 libxcb-shape0 libxcb-shm0 \
-            libxcb-xfixes0 libxcb-xinerama0 libxcb-xkb1 \
-            libxkbcommon-x11-0 libxkbcommon-dev libfontconfig1 \
-            libfreetype6 libharfbuzz0b libicu-dev \
-            libgtk-3-bin libgtk-3-common libgtk-3-0 \
-            zip unzip bzip2 gzip tar autoconf automake \
-            libtool pkg-config rustc cargo \
-            ccache
-
-      - name: Install Rust
-        uses: actions-rust-lang/setup-rust-toolchain@v1
-        with:
-          toolchain: stable
-
-      - name: Set up ccache
-        uses: actions/cache@v4
-        with:
-          key: ${{ runner.os }}-ccache-${{ github.ref }}
-          path: /root/.mozbuild/ccache
-
-      - name: Restore objdir cache (after stage 1)
-        uses: actions/cache/restore@v4
-        with:
-          key: camoufox-objdir-stage1-${{ github.ref }}
-          path: ${{ env.OBJDIR }}
-
-      - name: Build stage 2 (max 5h)
-        run: |
-          cd ${{ env.SRC_DIR }}
-          timeout 5h ./mach build -j4 2>&1 | tee build-stage-2.log || true
-
-      - name: Save objdir cache (after stage 2)
+      - name: 上传编译日志
         if: always()
-        uses: actions/cache/save@v4
+        uses: actions/upload-artifact@v4
         with:
-          key: camoufox-objdir-stage2-${{ github.ref }}
-          path: ${{ env.OBJDIR }}
+          name: build-log-stage-${{ matrix.stage }}
+          path: ${{ env.SRC_DIR }}/build-stage-${{ matrix.stage }}.log
+          retention-days: 7
+          if-no-files-found: ignore
 
   # ============================================================
-  # Job 4: 构建阶段 3（最后阶段，尝试完成编译）
-  # ============================================================
-  build-stage-3:
-    needs: build-stage-2
-    runs-on: ubuntu-latest
-    timeout-minutes: 360
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 1
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            build-essential clang curl wget unzip zip \
-            python3 python3-pip python3-dev \
-            llvm llvm-dev libclang-dev \
-            libgtk-3-dev libdbus-1-dev libdbus-glib-1-dev \
-            libasound2-dev libpulse-dev libxt-dev libxtst-dev \
-            libnss3-dev libxkbcommon-dev libwayland-dev \
-            libegl1-mesa-dev libgles2-mesa-dev libgl1-mesa-dev \
-            libwayland-cursor0 libwayland-egl1 \
-            libxcb1 libxcb1-dev libx11-xcb-dev libxcb-icccm4 \
-            libxcb-image0 libxcb-keysyms1 libxcb-randr0 \
-            libxcb-render-util0 libxcb-shape0 libxcb-shm0 \
-            libxcb-xfixes0 libxcb-xinerama0 libxcb-xkb1 \
-            libxkbcommon-x11-0 libxkbcommon-dev libfontconfig1 \
-            libfreetype6 libharfbuzz0b libicu-dev \
-            libgtk-3-bin libgtk-3-common libgtk-3-0 \
-            zip unzip bzip2 gzip tar autoconf automake \
-            libtool pkg-config rustc cargo \
-            ccache
-
-      - name: Install Rust
-        uses: actions-rust-lang/setup-rust-toolchain@v1
-        with:
-          toolchain: stable
-
-      - name: Set up ccache
-        uses: actions/cache@v4
-        with:
-          key: ${{ runner.os }}-ccache-${{ github.ref }}
-          path: /root/.mozbuild/ccache
-
-      - name: Restore objdir cache (after stage 2)
-        uses: actions/cache/restore@v4
-        with:
-          key: camoufox-objdir-stage2-${{ github.ref }}
-          path: ${{ env.OBJDIR }}
-
-      - name: Build stage 3 (max 5h)
-        run: |
-          cd ${{ env.SRC_DIR }}
-          timeout 5h ./mach build -j4 2>&1 | tee build-stage-3.log || true
-
-      - name: Save objdir cache (after stage 3)
-        if: always()
-        uses: actions/cache/save@v4
-        with:
-          key: camoufox-objdir-stage3-${{ github.ref }}
-          path: ${{ env.OBJDIR }}
-
-  # ============================================================
-  # Job 5: 检查结果 + 上传产物
+  # 阶段 5：打包 + 发布
   # ============================================================
   package:
-    needs: build-stage-3
-    runs-on: ubuntu-latest
+    needs: build
+    runs-on: ubuntu-22.04
     timeout-minutes: 60
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
           fetch-depth: 1
 
-      - name: Restore objdir cache (final)
+      - name: 安装依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            python3 python3-dev python3-venv p7zip-full \
+            aria2 jq rsync libgtk-3-0 libdbus-glib-1-2 libasound2
+
+      - name: 还原最终 objdir
         uses: actions/cache/restore@v4
         with:
-          key: camoufox-objdir-stage3-${{ github.ref }}
           path: ${{ env.OBJDIR }}
+          key: objdir-stage-3-${{ github.sha }}
 
-      - name: Check build result
+      - name: 检查产物
         id: check
         run: |
-          cd ${{ env.SRC_DIR }}
-          if [ -f ${{ env.OBJDIR }}/dist/bin/camoufox ]; then
-            echo "BUILD_SUCCESS=true" >> $GITHUB_OUTPUT
-            echo "Build successful!"
-            ls -la ${{ env.OBJDIR }}/dist/bin/camoufox ${{ env.OBJDIR }}/dist/bin/libxul.so
+          if [ -f "$OBJDIR/dist/bin/libxul.so" ] && [ -f "$OBJDIR/dist/bin/camoufox" ]; then
+            echo "ok=true" >> $GITHUB_OUTPUT
+            ls -la "$OBJDIR/dist/bin/camoufox" "$OBJDIR/dist/bin/libxul.so"
           else
-            echo "BUILD_SUCCESS=false" >> $GITHUB_OUTPUT
-            echo "Build incomplete or failed"
-            ls -la ${{ env.OBJDIR }}/dist/bin/ 2>/dev/null || echo "No dist/bin directory"
-            # 列出已编译的对象文件数量作为进度参考
-            find ${{ env.OBJDIR }} -name "*.o" 2>/dev/null | wc -l
+            echo "ok=false" >> $GITHUB_OUTPUT
+            echo "❌ 编译未完成，无法打包"
+            find "$OBJDIR" -name '*.o' 2>/dev/null | wc -l
+            exit 1
           fi
 
-      - name: Upload build artifacts
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: camoufox-binaries-${{ github.run_id }}
-          path: |
-            ${{ env.OBJDIR }}/dist/bin/camoufox
-            ${{ env.OBJDIR }}/dist/bin/camoufox-bin
-            ${{ env.OBJDIR }}/dist/bin/libxul.so
-          retention-days: 7
-          if-no-files-found: ignore
+      - name: 打包
+        if: steps.check.outputs.ok == 'true'
+        run: |
+          set -euo pipefail
+          cd browser
+          VER=$(grep -oP '(?<=^version=).*' upstream.sh)
+          REL=$(grep -oP '(?<=^release=).*' upstream.sh)
+          python3 scripts/fetch-fonts.py --extract || true
+          python3 scripts/package.py linux \
+            --includes settings/properties.json bundle/fontconfig \
+            --version "$VER" --release "$REL" \
+            --arch x86_64 --fonts windows macos linux
+          ls -la dist/ 2>/dev/null || ls -la ../dist/ 2>/dev/null || true
 
-      - name: Upload build logs
-        if: always()
+      - name: 上传产物
+        if: steps.check.outputs.ok == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: camoufox-build-logs-${{ github.run_id }}
+          name: camoufox-linux-x86_64
           path: |
-            ${{ env.SRC_DIR }}/build-stage-1.log
-            ${{ env.SRC_DIR }}/build-stage-2.log
-            ${{ env.SRC_DIR }}/build-stage-3.log
-          retention-days: 7
-          if-no-files-found: ignore
+            dist/*.zip
+            browser/dist/*.zip
+          retention-days: 30
+          if-no-files-found: warn

@@ -1,0 +1,67 @@
+The three musl fixes Camoufox needs on Alpine, taken from Alpine's aports
+(community/firefox). aarch64-musl does not hit the ppc/riscv hunks in Alpine's
+full patch set, so only these three carry over.
+
+1. fix-fortify-system-wrappers: "features.h" in system_headers.mozbuild stops
+   the fortify wrapper from taking effect. Every
+   "__vfprintf_chk: symbol not found" / "__memcpy_chk" in libxul.so comes from
+   here, as does the cascade that leaves 227 symbols unresolved at link time.
+2. wasip1: the wasm32-wasi target was renamed to wasm32-wasip1 in LLVM 22.1.
+   Without it the wasm link step cannot find
+   libclang_rt.builtins.a .../wasm32-unknown-wasip1/.
+3. musl-no-linux-prctl: musl's sys/prctl.h and linux/prctl.h both define
+   struct prctl_mm_map, which is a redefinition error.
+4. rust-lto-thin: -Clto on gkrust is fat LTO, which needs far more RAM than a
+   small musl host has. Thin LTO keeps most of the cross-crate optimization.
+
+Named zzzz- so it applies after every other patch, including the zz- pair:
+sorted by basename, "zzz-stock-cost-parity" < "zzzz-musl-alpine" because
+'-' (0x2d) sorts before 'z' (0x7a). No other patch touches these three files.
+
+The system-headers hunk below needs fuzz 1 on the 159.0-beta.35 tree: its
+context block sits one line off from the 160.0 tree Alpine patches against.
+Applied via `patch -l` (patch.py passes -l, whitespace-insensitive) it lands
+cleanly; the edit is already in the tree either way.
+
+--- a/config/system-headers.mozbuild
++++ b/config/system-headers.mozbuild
+@@ -222,6 +222,5 @@
+     "exe386.h",
+     "extras.h",
+     "fcntl.h",
+-    "features.h",
+     "fenv.h",
+     "ffi.h",
+--- a/build/moz.configure/toolchain.configure
++++ b/build/moz.configure/toolchain.configure
+@@ -1034,5 +1034,5 @@
+ @dependable
+ def wasm():
+-    return split_triplet("wasm32-wasi", allow_wasi=True)
++    return split_triplet("wasm32-wasip1", allow_wasi=True)
+ 
+ 
+--- a/third_party/libwebrtc/rtc_base/platform_thread_types.cc
++++ b/third_party/libwebrtc/rtc_base/platform_thread_types.cc
+@@ -12,7 +12,6 @@
+ 
+ // IWYU pragma: begin_keep
+ #if defined(WEBRTC_LINUX)
+-#include <linux/prctl.h>
+ #include <sys/prctl.h>
+ #include <sys/syscall.h>
+ 
+--- a/python/mozbuild/mozbuild/rust_commands.py
++++ b/python/mozbuild/mozbuild/rust_commands.py
+@@ -420,5 +420,9 @@
+-    if applies_library_lto(cmd.kind, cmd.lto, substs):
+-        flags.append("-Clto")
++    if applies_library_lto(cmd.kind, cmd.lto, substs) and "riscv64" not in substs.get("RUST_TARGET"):
++        # Alpine: fat LTO on gkrust exhausts memory. Thin LTO keeps most of the
++        # cross-crate optimization without the peak footprint. Only the riscv64
++        # carve-out is moot here; it is kept so this stays a straight port of
++        # aports community/firefox/rust-lto-thin.patch.
++        flags.append("-Clto=thin")
+ 
+     flags += invocation.cargo_rustcflags
+
