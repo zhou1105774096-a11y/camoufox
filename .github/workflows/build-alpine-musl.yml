@@ -48,7 +48,7 @@ jobs:
           # 注意：alpine:3.24 的 clang/lld 主版本是 22（clang22 / lld22），
           # 不是 aports master 里的 23（那是 edge）。用 22 与本机一致。
           apk add --no-cache \
-            alpine-sdk build-base bash clang22 clang22-libclang lld22 \
+            alpine-sdk build-base bash curl clang22 clang22-libclang lld22 \
             llvm llvm22-dev compiler-rt wasi-sdk nasm \
             python3 py3-pip py3-setuptools py3-virtualenv \
             rust cargo cbindgen \
@@ -59,7 +59,7 @@ jobs:
             dav1d-dev aom-dev pipewire-dev mesa-dev mesa-dri-gallium \
             libxcomposite-dev wireless-tools-dev \
             zip unzip p7zip aria2 patchelf pciutils \
-            bsd-compat-headers linux-headers sed m4 automake libtool \
+            bsd-compat-headers linux-headers sed m4 automake libtool patch \
             nodejs mimalloc2-insecure scudo-malloc \
             xvfb-run dbus-x11 fontconfig-dev freetype-dev
 
@@ -101,10 +101,12 @@ jobs:
             widevine.patch
           do
             echo "→ $p"
-            curl -fsSL "$BASE/$p" -o "/tmp/aports/$p" || echo "  (跳过，取不到)"
+            # 失败不回退：缺少补丁会导致编译失败，早点暴露更好
+            curl -fsSL --retry 3 --retry-delay 2 "$BASE/$p" -o "/tmp/aports/$p"
           done
-          curl -fsSL "$BASE/mozconfig" -o /tmp/aports/mozconfig
-          curl -fsSL "$BASE/stab.h" -o /tmp/aports/stab.h || true
+          curl -fsSL --retry 3 "$BASE/mozconfig" -o /tmp/aports/mozconfig
+          curl -fsSL --retry 3 "$BASE/stab.h" -o /tmp/aports/stab.h || true
+          echo "拉取到 $(ls /tmp/aports/*.patch | wc -l) 个补丁"
           ls -la /tmp/aports/
 
       - name: 打 Camoufox 补丁
