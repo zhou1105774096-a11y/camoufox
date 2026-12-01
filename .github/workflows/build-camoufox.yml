@@ -84,7 +84,8 @@ jobs:
       - name: Configure build
         run: |
           cd ${{ env.SRC_DIR }}
-          ./mach configure
+          # 限制 configure 最多 30 分钟，避免无限卡住
+          timeout 30m ./mach configure 2>&1 | tee configure.log || { echo "❌ Configure timed out or failed after 30 minutes"; exit 1; }
 
       - name: Save objdir cache (pre-build)
         uses: actions/cache/save@v4
