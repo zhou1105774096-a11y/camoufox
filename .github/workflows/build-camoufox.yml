@@ -16,8 +16,7 @@ env:
   OBJDIR: browser/camoufox-159.0-beta.35/obj-aarch64-unknown-linux-musl
   SRC_DIR: browser/camoufox-159.0-beta.35
 
-# 同一次 workflow 运行的所有 Job 共享 github.run_id，用作 cache key
-# 这样不需要在 Job 间传递 outputs
+# 所有 Job 共享 github.ref（分支名）作为 cache key，这样跨运行可复用编译进度
 
 jobs:
   # ============================================================
@@ -90,7 +89,7 @@ jobs:
       - name: Save objdir cache (pre-build)
         uses: actions/cache/save@v4
         with:
-          key: camoufox-objdir-prebuild-${{ github.run_id }}
+          key: camoufox-objdir-prebuild-${{ github.ref }}
           path: ${{ env.OBJDIR }}
 
   # ============================================================
@@ -148,7 +147,7 @@ jobs:
       - name: Restore objdir cache (pre-build)
         uses: actions/cache/restore@v4
         with:
-          key: camoufox-objdir-prebuild-${{ github.run_id }}
+          key: camoufox-objdir-prebuild-${{ github.ref }}
           path: ${{ env.OBJDIR }}
 
       - name: Build stage 1 (max 5h)
@@ -161,7 +160,7 @@ jobs:
         if: always()
         uses: actions/cache/save@v4
         with:
-          key: camoufox-objdir-stage1-${{ github.run_id }}
+          key: camoufox-objdir-stage1-${{ github.ref }}
           path: ${{ env.OBJDIR }}
 
   # ============================================================
@@ -219,7 +218,7 @@ jobs:
       - name: Restore objdir cache (after stage 1)
         uses: actions/cache/restore@v4
         with:
-          key: camoufox-objdir-stage1-${{ github.run_id }}
+          key: camoufox-objdir-stage1-${{ github.ref }}
           path: ${{ env.OBJDIR }}
 
       - name: Build stage 2 (max 5h)
@@ -231,7 +230,7 @@ jobs:
         if: always()
         uses: actions/cache/save@v4
         with:
-          key: camoufox-objdir-stage2-${{ github.run_id }}
+          key: camoufox-objdir-stage2-${{ github.ref }}
           path: ${{ env.OBJDIR }}
 
   # ============================================================
@@ -289,7 +288,7 @@ jobs:
       - name: Restore objdir cache (after stage 2)
         uses: actions/cache/restore@v4
         with:
-          key: camoufox-objdir-stage2-${{ github.run_id }}
+          key: camoufox-objdir-stage2-${{ github.ref }}
           path: ${{ env.OBJDIR }}
 
       - name: Build stage 3 (max 5h)
@@ -301,7 +300,7 @@ jobs:
         if: always()
         uses: actions/cache/save@v4
         with:
-          key: camoufox-objdir-stage3-${{ github.run_id }}
+          key: camoufox-objdir-stage3-${{ github.ref }}
           path: ${{ env.OBJDIR }}
 
   # ============================================================
@@ -320,7 +319,7 @@ jobs:
       - name: Restore objdir cache (final)
         uses: actions/cache/restore@v4
         with:
-          key: camoufox-objdir-stage3-${{ github.run_id }}
+          key: camoufox-objdir-stage3-${{ github.ref }}
           path: ${{ env.OBJDIR }}
 
       - name: Check build result
