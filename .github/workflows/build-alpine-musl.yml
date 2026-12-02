@@ -141,6 +141,14 @@ jobs:
           done
           echo "共应用 $APPLIED 个 Alpine 补丁"
           [ -f "$APR/stab.h" ] && cp "$APR/stab.h" toolkit/crashreporter/google-breakpad/src/ || true
+
+          # 补丁修改了 vendor crate 的源码，但 cargo 会校验 .cargo-checksum.json，
+          # 报 "the listed checksum of ... has changed"。
+          # 清空受影响 crate 的文件清单（Alpine APKBUILD 的 _clear_vendor_checksums）。
+          for c in rustix libc cc zeitstempel wgpu-hal alsa; do
+            f="third_party/rust/$c/.cargo-checksum.json"
+            [ -f "$f" ] && sed -i 's/\ ("files":{\)[^}]*/\1/' "$f" && echo "  清空校验和: $c"
+          done
           find . -name '*.rej' -delete || true
 
       - name: 写 mozconfig
@@ -159,6 +167,12 @@ jobs:
           ac_add_options --disable-default-browser-agent
           ac_add_options --disable-bootstrap
           ac_add_options --disable-profiling
+          # musl 适配：musl 的 stdlib.h 已声明 malloc/calloc/realloc/free 且不带
+          # noexcept，而 Firefox 的 memory/build/malloc_decls.h 用
+          # NOTHROW_MALLOC_DECL 重声明一次，C++ 下报
+          #   error: exception specification in declaration does not match
+          # Alpine 官方 mozconfig 就是靠 --disable-jemalloc 绕开的。
+          ac_add_options --disable-jemalloc
           ac_add_options --without-wasm-sandboxed-libraries
           ac_add_options --with-app-name=camoufox
           ac_add_options --with-branding=browser/branding/camoufox
