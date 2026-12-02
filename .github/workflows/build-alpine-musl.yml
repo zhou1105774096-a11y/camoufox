@@ -197,6 +197,10 @@ jobs:
           ac_add_options --with-branding=browser/branding/camoufox
           ac_add_options --with-unsigned-addon-scopes=app,system
           ac_add_options --enable-linker=lld
+          # bindgen 靠这个找 libclang。环境变量 LIBCLANG_PATH 会被 mach
+          # 的构建环境丢弃，必须走 configure 选项。
+          # 实测 dlopen 该库成功（诊断步输出了 OK），只是 bindgen 需要它。
+          ac_add_options --with-libclang-path=/usr/lib/llvm22/lib
           ac_add_options --enable-rust-simd
           # Alpine 的 rust 报 host 为 x86_64-alpine-linux-musl（Alpine 打了
           # vendor 补丁），而 Firefox configure 期望 *-unknown-linux-musl。
