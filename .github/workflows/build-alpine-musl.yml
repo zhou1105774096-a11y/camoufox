@@ -246,12 +246,18 @@ jobs:
           set -eux
           cd "browser/camoufox-${FF_VER}-${FF_REL}"
           export MOZBUILD_STATE_PATH=$HOME/.mozbuild
-          # 用 mimalloc-insecure 规避默认分配器在 ~70% 内存时返回 oom
-          if [ -f /usr/lib/libmimalloc-insecure.so.2 ]; then
-            export LD_PRELOAD=/usr/lib/libmimalloc-insecure.so.2
-          fi
+          # LD_PRELOAD 的 mimalloc 会替换 allocator，可能干扰 bindgen 的\n          # dlopen（上一次的 "Dynamic loading not supported"）。
+          # 先不用，优先保证能编过；内存不够再回来开。
           unset RUSTFLAGS CARGO_PROFILE_RELEASE_LTO CARGO_PROFILE_RELEASE_OPT_LEVEL
-          export LDFLAGS="-Wl,--thinlto-jobs=4"
+          # 不要设 LDFLAGS：它会被 cargo 传给 build script 自己的链接，
+          # bindgen 加载 libclang 时因此报 "Dynamic loading not supported"。
+          # 关掉 LTO 后也不需要 --thinlto-jobs。
+          unset LDFLAGS
+          # bindgen 通过 LIBCLANG_PATH 找 libclang；Alpine 装在 llvm22 下，
+          # 而 libLLVM.so.22.1 在 /usr/lib。
+          export LIBCLANG_PATH=/usr/lib/llvm22/lib
+          # musl 下 dlopen 需要显式知道库路径
+          export LD_LIBRARY_PATH=/usr/lib/llvm22/lib:/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
           # 不用 `|| true` 吞掉失败：否则超时/报错都会显示为绿色，
           # 像上一次那样编译根本没启动却标 success。
           # busybox timeout 不认 4h30m 这种组合式时长，用纯秒数。
