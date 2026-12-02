@@ -176,7 +176,9 @@ jobs:
           cd "browser/camoufox-${FF_VER}-${FF_REL}"
           export MOZBUILD_STATE_PATH=$HOME/.mozbuild
           # --kill-after 确保 mach 忽略 SIGTERM 时被强杀（旧流水线挂 6 小时的教训）
-          timeout --signal=TERM --kill-after=120s 40m ./mach configure 2>&1 | tail -60
+          # 注意：Alpine 的是 busybox timeout，只认 -s SIG / -k SECS，
+          # 不认 GNU 的 --signal=/--kill-after= 长选项。
+          timeout -s TERM -k 120 40m ./mach configure 2>&1 | tail -60
 
       - name: 编译
         timeout-minutes: 280
@@ -185,13 +187,16 @@ jobs:
           cd "browser/camoufox-${FF_VER}-${FF_REL}"
           export MOZBUILD_STATE_PATH=$HOME/.mozbuild
           # 用 mimalloc-insecure 规避默认分配器在 ~70% 内存时返回 oom
-          export LD_PRELOAD=/usr/lib/libmimalloc-insecure.so.2 || true
+          if [ -f /usr/lib/libmimalloc-insecure.so.2 ]; then
+            export LD_PRELOAD=/usr/lib/libmimalloc-insecure.so.2
+          fi
           unset RUSTFLAGS CARGO_PROFILE_RELEASE_LTO CARGO_PROFILE_RELEASE_OPT_LEVEL
           export LDFLAGS="-Wl,--thinlto-jobs=4"
-          timeout --signal=TERM --kill-after=180s 4h30m ./mach build -j4 2>&1 | tee build.log || true
+          # 不用 `|| true` 吞掉失败：否则超时/报错都会显示为绿色，
+          # 像上一次那样编译根本没启动却标 success。
+          timeout -s TERM -k 180 4h30m ./mach build -j4 2>&1 | tee build.log
           echo "=== 结果 ==="
-          ls -la obj-*/dist/bin/libxul.so 2>/dev/null && echo "✅ 编译成功" || echo "❌ 未产出 libxul.so"
-          find obj-* -name '*.o' 2>/dev/null | wc -l
+          ls -la obj-*/dist/bin/libxul.so
 
       - name: 上传编译日志
         if: always()
