@@ -77,37 +77,17 @@ jobs:
           cd "$SRC" && bash ../scripts/copy-additions.sh "${FF_VER}" "${FF_REL}"
           du -sh .
 
-      - name: 拉取 Alpine aports 补丁集
-        timeout-minutes: 10
+      - name: 准备 Alpine aports 补丁集
+        timeout-minutes: 5
         run: |
           set -eux
-          mkdir -p /tmp/aports
-          BASE="https://gitlab.alpinelinux.org/alpine/aports/-/raw/master/community/firefox"
-          for p in \
-            abseil-cpp.patch \
-            fix-fortify-system-wrappers.patch \
-            glean-stub.patch \
-            hunspell-csutil-ios.patch \
-            lfs64.patch \
-            mobile.patch \
-            musl-no-linux-prctl.patch \
-            rust-lto-thin.patch \
-            rustix-statx-1.1.5.patch \
-            sandbox-sched_setscheduler.patch \
-            sqlite-ppc.patch \
-            time64.patch \
-            wasip1.patch \
-            wasm2c-various-archs.patch \
-            widevine.patch
-          do
-            echo "→ $p"
-            # 失败不回退：缺少补丁会导致编译失败，早点暴露更好
-            curl -fsSL --retry 3 --retry-delay 2 "$BASE/$p" -o "/tmp/aports/$p"
-          done
-          curl -fsSL --retry 3 "$BASE/mozconfig" -o /tmp/aports/mozconfig
-          curl -fsSL --retry 3 "$BASE/stab.h" -o /tmp/aports/stab.h || true
-          echo "拉取到 $(ls /tmp/aports/*.patch | wc -l) 个补丁"
-          ls -la /tmp/aports/
+          # 补丁已预先入库到 patches/alpine-aports/。
+          # 不在 CI 里现拉：gitlab.alpinelinux.org 对 Actions 的
+          # curl 返回 418（反爬），在本机拉好再提交更可靠。
+          SRC=ci/alpine-patches
+          test -d "$SRC" || { echo "缺少 $SRC"; exit 1; }
+          echo "本地补丁集: $(ls $SRC/*.patch | wc -l) 个"
+          ls -la "$SRC"
 
       - name: 打 Camoufox 补丁
         timeout-minutes: 30
@@ -126,9 +106,10 @@ jobs:
         timeout-minutes: 10
         run: |
           set -eux
+          APR=/__w/camoufox/camoufox/ci/alpine-patches
           cd "browser/camoufox-${FF_VER}-${FF_REL}"
           APPLIED=0
-          for p in /tmp/aports/*.patch; do
+          for p in "$APR"/*.patch; do
             name=$(basename "$p")
             case "$name" in
               loong*|sqlite-ppc*) echo "跳过 $name（非 aarch64）"; continue ;;
@@ -137,13 +118,12 @@ jobs:
               echo "✅ $name"
               APPLIED=$((APPLIED+1))
             else
-              echo "⚠️  $name 未完全应用（已应用部分见日志）"
-              tail -5 /tmp/pp.log || true
+              echo "⚠️  $name 未完全应用"
+              tail -8 /tmp/pp.log || true
             fi
           done
           echo "共应用 $APPLIED 个 Alpine 补丁"
-          # breakpad 需要 stab.h
-          [ -f /tmp/aports/stab.h ] && cp /tmp/aports/stab.h toolkit/crashreporter/google-breakpad/src/ || true
+          [ -f "$APR/stab.h" ] && cp "$APR/stab.h" toolkit/crashreporter/google-breakpad/src/ || true
           find . -name '*.rej' -delete || true
 
       - name: 写 mozconfig
