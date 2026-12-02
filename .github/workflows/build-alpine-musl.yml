@@ -240,6 +240,27 @@ jobs:
           # 不认 GNU 的 --signal=/--kill-after= 长选项。
           timeout -s TERM -k 120 40m ./mach configure 2>&1 | tail -60
 
+      - name: 诊断 libclang 可用性
+        run: |
+          set -eux
+          ls -la /usr/lib/llvm22/lib/libclang.so* || true
+          ls -la /usr/lib/libLLVM*.so* || true
+          echo "--- ldd libclang ---"
+          ldd /usr/lib/llvm22/lib/libclang.so.22.1.3 || true
+          echo "--- 实际 dlopen 测试 ---"
+          cat > /tmp/dl.c <<'EOF'
+          #include <dlfcn.h>
+          #include <stdio.h>
+          int main(int argc, char** argv) {
+            void* h = dlopen(argv[1], RTLD_NOW);
+            if (!h) { printf("FAIL: %s\n", dlerror()); return 1; }
+            printf("OK\n");
+            return 0;
+          }
+          EOF
+          clang -o /tmp/dl /tmp/dl.c -ldl
+          /tmp/dl /usr/lib/llvm22/lib/libclang.so.22.1.3 || true
+
       - name: 编译
         timeout-minutes: 280
         run: |
