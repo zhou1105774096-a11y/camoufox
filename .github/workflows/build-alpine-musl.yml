@@ -51,7 +51,7 @@ jobs:
             alpine-sdk build-base bash curl clang22 clang22-libclang lld22 \
             llvm llvm22-dev compiler-rt wasi-sdk nasm \
             python3 py3-pip py3-setuptools py3-virtualenv \
-            rust cargo cbindgen \
+            cbindgen \
             gtk+3.0-dev gtk+3.0 dbus-dev alsa-lib-dev pulseaudio-dev \
             libxt-dev nss-dev nspr-dev icu-dev libffi-dev \
             libjpeg-turbo-dev libvpx-dev libwebp-dev libevent-dev \
@@ -62,6 +62,23 @@ jobs:
             bsd-compat-headers linux-headers sed m4 automake libtool patch \
             nodejs mimalloc2-insecure scudo-malloc \
             xvfb-run dbus-x11 fontconfig-dev freetype-dev
+
+      - name: 安装 Rust（rustup，musl 原生）
+        timeout-minutes: 20
+        run: |
+          set -eux
+          # 不用 apk 的 rust：Alpine 给它打了 vendor 补丁，rustc -vV 报
+          # host=x86_64-alpine-linux-musl，Firefox configure 会拒绝：
+          #   The rust compiler host (…-alpine-linux-musl) is not suitable
+          #   for the configure host (…-unknown-linux-musl)
+          # rustup 的官方 musl 工具链报的是 *-unknown-linux-musl，正好匹配。
+          apk add --no-cache curl
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain stable \
+                       --target x86_64-unknown-linux-musl
+          . "$HOME/.cargo/env"
+          rustc -vV | grep host
+          echo "$HOME/.cargo/bin" >> $GITHUB_PATH
 
       - name: 下载并解包 Firefox 源码
         timeout-minutes: 30
@@ -204,7 +221,8 @@ jobs:
           export LDFLAGS="-Wl,--thinlto-jobs=4"
           # 不用 `|| true` 吞掉失败：否则超时/报错都会显示为绿色，
           # 像上一次那样编译根本没启动却标 success。
-          timeout -s TERM -k 180 4h30m ./mach build -j4 2>&1 | tee build.log
+          # busybox timeout 不认 4h30m 这种组合式时长，用纯秒数。
+          timeout -s TERM -k 180 16200 ./mach build -j4 2>&1 | tee build.log
           echo "=== 结果 ==="
           ls -la obj-*/dist/bin/libxul.so
 
