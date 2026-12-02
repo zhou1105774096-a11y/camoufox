@@ -150,9 +150,13 @@ jobs:
           ac_add_options --enable-rust-simd
           mk_add_options MOZ_MAKE_FLAGS="-j4"
           export CARGO_BUILD_JOBS=4
-          export MOZ_CRASHREPORTER=0
-          export MOZ_DATA_REPORTING=0
-          export MOZ_TELEMETRY_REPORTING=0
+          # 这几个是 mk 变量，必须用 mk_add_options；用 export 会触发
+          # "MOZ_TELEMETRY_REPORTING takes 0 values"。
+          # 只有 MOZ_REQUIRE_SIGNING / MOZILLA_OFFICIAL 是真正的环境变量。
+          mk_add_options MOZ_CRASHREPORTER=0
+          mk_add_options MOZ_DATA_REPORTING=0
+          mk_add_options MOZ_TELEMETRY_REPORTING=0
+          mk_add_options MOZ_SERVICES_HEALTHREPORT=0
           export MOZILLA_OFFICIAL=1
           export MOZ_REQUIRE_SIGNING=
           export MOZBUILD_STATE_PATH=$HOME/.mozbuild
