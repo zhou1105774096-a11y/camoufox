@@ -144,11 +144,20 @@ jobs:
 
           # 补丁修改了 vendor crate 的源码，但 cargo 会校验 .cargo-checksum.json，
           # 报 "the listed checksum of ... has changed"。
-          # 清空受影响 crate 的文件清单（Alpine APKBUILD 的 _clear_vendor_checksums）。
-          for c in rustix libc cc zeitstempel wgpu-hal alsa; do
-            f="third_party/rust/$c/.cargo-checksum.json"
-            [ -f "$f" ] && sed -i 's/\ ("files":{\)[^}]*/\1/' "$f" && echo "  清空校验和: $c"
-          done
+          # 直接清空 files 字典（Alpine APKBUILD 的 _clear_vendor_checksums），
+          # 用 python 而非 sed，避免转义差异导致静默失效。
+          python3 - <<'PYEOF'
+          import json, pathlib
+          for name in ("rustix", "libc", "cc", "zeitstempel", "wgpu-hal", "alsa"):
+              p = pathlib.Path(f"third_party/rust/{name}/.cargo-checksum.json")
+              if not p.exists():
+                  continue
+              d = json.loads(p.read_text())
+              before = len(d.get("files", {}))
+              d["files"] = {}
+              p.write_text(json.dumps(d))
+              print(f"  清空 {name} 校验和 ({before} 条)")
+          PYEOF
           find . -name '*.rej' -delete || true
 
       - name: 写 mozconfig
