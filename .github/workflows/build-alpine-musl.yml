@@ -148,6 +148,12 @@ jobs:
           ac_add_options --with-unsigned-addon-scopes=app,system
           ac_add_options --enable-linker=lld
           ac_add_options --enable-rust-simd
+          # Alpine 的 rust 报 host 为 x86_64-alpine-linux-musl（Alpine 打了
+          # vendor 补丁），而 Firefox configure 期望 *-unknown-linux-musl。
+          # 显式给出 target + 关掉 host 一致性校验，避免
+          # "rust compiler host is not suitable for the configure host"。
+          ac_add_options --target=x86_64-unknown-linux-musl
+          ac_add_options --host=x86_64-unknown-linux-musl
           mk_add_options MOZ_MAKE_FLAGS="-j4"
           export CARGO_BUILD_JOBS=4
           # 这几个是 mk 变量，必须用 mk_add_options；用 export 会触发
