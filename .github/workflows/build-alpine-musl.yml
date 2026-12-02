@@ -49,7 +49,7 @@ jobs:
           # 不是 aports master 里的 23（那是 edge）。用 22 与本机一致。
           apk add --no-cache \
             alpine-sdk build-base bash curl clang22 clang22-libclang lld22 \
-            llvm llvm22-dev compiler-rt wasi-sdk nasm \
+            llvm llvm22-dev llvm22-libs llvm22 compiler-rt wasi-sdk nasm \
             python3 py3-pip py3-setuptools py3-virtualenv \
             cbindgen \
             gtk+3.0-dev gtk+3.0 dbus-dev alsa-lib-dev pulseaudio-dev \
@@ -159,6 +159,16 @@ jobs:
               print(f"  清空 {name} 校验和 ({before} 条)")
           PYEOF
           find . -name '*.rej' -delete || true
+
+      - name: 修补 parakeet.cpp 缺失的 stdint
+        run: |
+          set -eux
+          cd "browser/camoufox-${FF_VER}-${FF_REL}"
+          H=third_party/parakeet.cpp/src/backend.hpp
+          # musl 下这个头偶发报 unknown type name 'int64_t'（<cstdint> 已 include
+          # 但没生效）。补一个 C 头兜底；已 include 的情况下重复引入无害。
+          sed -i '1a #include <stdint.h>' "$H"
+          head -6 "$H"
 
       - name: 写 mozconfig
         run: |
